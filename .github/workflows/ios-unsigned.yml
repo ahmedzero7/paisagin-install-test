@@ -1,0 +1,155 @@
+name: iOS unsigned build
+
+# Builds an unsigned iPhone app file (.ipa) on GitHub's Mac runner.
+# Sideloadly on a Windows PC then signs it with a free Apple ID and installs it.
+# Recipe follows the public Streamyfin project's unsigned build (Expo SDK 58).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned .ipa
+    # Standard Mac runner with Xcode 27 (free for public repos).
+    # Do not switch to xcode-27-xlarge: that one is always billed.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      EXPO_NO_TELEMETRY: 1
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Show tool versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          echo "node $(node --version), npm $(npm --version), pod $(pod --version)"
+
+      - name: Install packages
+        run: npm ci
+
+      - name: Stamp the build label
+        env:
+          COMMIT: ${{ github.sha }}
+          RUN: ${{ github.run_number }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const info = {
+              builtAt: new Date().toISOString(),
+              commit: process.env.COMMIT,
+              run: process.env.RUN,
+            };
+            fs.writeFileSync("build-info.json", JSON.stringify(info, null, 2) + "\n");
+          '
+          cat build-info.json
+
+      - name: Generate the iOS project
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Install CocoaPods packages
+        working-directory: ios
+        run: pod install
+
+      - name: Archive without signing
+        run: |
+          set -euo pipefail
+          WORKSPACE=$(ls -d ios/*.xcworkspace | head -n 1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Workspace: $WORKSPACE"
+          echo "Scheme: $SCHEME"
+          mkdir -p build
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "build/$SCHEME.xcarchive" \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee build/xcodebuild.log | xcbeautify
+
+      - name: Package the .ipa
+        run: |
+          set -euo pipefail
+          APP=$(ls -d build/*.xcarchive/Products/Applications/*.app | head -n 1)
+          echo "App: $APP"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && zip -qry PaisaGinTest-unsigned.ipa Payload)
+          ls -lh build/*.ipa
+
+      - name: Check the .ipa
+        run: |
+          set -euo pipefail
+          APP=$(ls -d build/Payload/*.app | head -n 1)
+          PLIST="$APP/Info.plist"
+          read_key() { /usr/libexec/PlistBuddy -c "Print :$1" "$PLIST"; }
+
+          WANT_ID=$(node -p 'require("./app.json").expo.ios.bundleIdentifier')
+          GOT_ID=$(read_key CFBundleIdentifier)
+          echo "App ID:        $GOT_ID"
+          echo "Name:          $(read_key CFBundleDisplayName)"
+          echo "Version:       $(read_key CFBundleShortVersionString) ($(read_key CFBundleVersion))"
+          echo "Minimum iOS:   $(read_key MinimumOSVersion)"
+          echo "Face ID text:  $(read_key NSFaceIDUsageDescription)"
+          echo "Scene set-up:"
+          read_key UIApplicationSceneManifest
+
+          if [ "$GOT_ID" != "$WANT_ID" ]; then
+            echo "::error::App ID is $GOT_ID, expected $WANT_ID"
+            exit 1
+          fi
+          if [ ! -f "$APP/main.jsbundle" ]; then
+            echo "::error::main.jsbundle is missing, so the app would open to a blank screen"
+            exit 1
+          fi
+          echo "JS bundle:     $(du -h "$APP/main.jsbundle" | cut -f1)"
+
+          if [ -e "$APP/embedded.mobileprovision" ] || [ -d "$APP/_CodeSignature" ]; then
+            echo "::warning::The app looks signed, but this build should be unsigned"
+          else
+            echo "Signing:       none (expected; Sideloadly signs it)"
+          fi
+          echo "CPU types:     $(lipo -archs "$APP/$(read_key CFBundleExecutable)")"
+          echo "IPA size:      $(du -h build/*.ipa | cut -f1)"
+
+      - name: Upload the .ipa
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PaisaGinTest-unsigned-ipa-${{ github.run_number }}
+          path: build/*.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xcodebuild-log-${{ github.run_number }}
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
