@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { isRunningInExpoGo } from 'expo';
 import * as Application from 'expo-application';
 import { File, Paths } from 'expo-file-system';
 import * as LocalAuthentication from 'expo-local-authentication';
@@ -8,6 +9,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import buildInfoJson from './build-info.json';
+import { readPlistDate } from './signing';
 
 // Throwaway install test for Paisa Gin. It only proves the $0 install route:
 // cloud build, Sideloadly signing, Face ID, a local reminder, saved data and
@@ -16,9 +18,15 @@ import buildInfoJson from './build-info.json';
 type BuildInfo = { builtAt: string | null; commit: string | null; run: string | null };
 const buildInfo = buildInfoJson as BuildInfo;
 
+// True only inside the Expo Go app. There, only check 1 means anything: Face
+// ID is not supported, and the IDs and saved data belong to Expo Go itself.
+const inExpoGo = isRunningInExpoGo();
+
 const COUNTER_KEY = 'paisagin-test:counter';
 const FIRST_OPEN_KEY = 'paisagin-test:first-open';
 const REMINDER_SECONDS = 120;
+const FACE_ID_SETTINGS =
+  "If you tapped Don't Allow, open Settings > Face ID & Passcode > Other Apps and turn on Paisa Gin Test.";
 
 // Local reminders only. Free Apple signing has no push entitlement, so this
 // file never asks for a push token.
@@ -72,30 +80,44 @@ type Signing =
   | { state: 'found'; signed: Date | null; expires: Date }
   | { state: 'error'; message: string };
 
-// Sideloadly signs the app with a provisioning profile and puts a copy in the
-// app bundle. The copy is a signed binary wrapper around a plain-text plist,
-// so it is read as bytes and searched for the 2 date keys.
-function readPlistDate(text: string, key: string): Date | null {
-  const match = new RegExp(`<key>${key}</key>\\s*<date>([^<]+)</date>`).exec(text);
-  if (!match) return null;
-  const date = new Date(match[1].trim());
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
+// Sideloadly signs the app with a provisioning profile and should put a copy
+// in the app bundle. Each way this can fail gets its own text on screen,
+// because this route has no Mac console to read.
 async function readSigning(): Promise<Signing> {
   try {
     const profile = new File(Paths.bundle, 'embedded.mobileprovision');
     if (!profile.exists) return { state: 'none' };
     const bytes = await profile.bytes();
-    let text = '';
-    for (let i = 0; i < bytes.length; i += 4096) {
-      text += String.fromCharCode(...bytes.subarray(i, i + 4096));
+    const expires = readPlistDate(bytes, 'ExpirationDate');
+    if (!expires) {
+      return {
+        state: 'error',
+        message: `Signing file read (${bytes.length} bytes), but no expiry date was found in it.`,
+      };
     }
-    const expires = readPlistDate(text, 'ExpirationDate');
-    if (!expires) return { state: 'error', message: 'Signing file found, but it has no expiry date.' };
-    return { state: 'found', signed: readPlistDate(text, 'CreationDate'), expires };
+    return { state: 'found', signed: readPlistDate(bytes, 'CreationDate'), expires };
   } catch (e) {
-    return { state: 'error', message: errorText(e) };
+    return { state: 'error', message: `Could not read the signing file: ${errorText(e)}` };
+  }
+}
+
+const INSTALL_TYPES: Record<number, string> = {
+  [Application.ApplicationReleaseType.UNKNOWN]: 'unknown',
+  [Application.ApplicationReleaseType.SIMULATOR]: 'simulator',
+  [Application.ApplicationReleaseType.ENTERPRISE]: 'enterprise',
+  [Application.ApplicationReleaseType.DEVELOPMENT]: 'development',
+  [Application.ApplicationReleaseType.AD_HOC]: 'ad hoc',
+  [Application.ApplicationReleaseType.APP_STORE]: 'App Store',
+};
+
+// What iOS itself says about how this copy was installed. A second opinion
+// on the signing file: "development" means iOS found one.
+async function readInstallType(): Promise<string> {
+  try {
+    const type = await Application.getIosApplicationReleaseTypeAsync();
+    return INSTALL_TYPES[type] ?? `code ${type}`;
+  } catch (e) {
+    return `not readable (${errorText(e)})`;
   }
 }
 
@@ -111,6 +133,7 @@ function describeBuild(): string {
 export default function App() {
   const [now, setNow] = useState(() => new Date());
   const [signing, setSigning] = useState<Signing>({ state: 'loading' });
+  const [installType, setInstallType] = useState('…');
   const [faceId, setFaceId] = useState('Not tried yet.');
   const [reminder, setReminder] = useState('Not set yet.');
   const [count, setCount] = useState<number | null>(null);
@@ -124,6 +147,7 @@ export default function App() {
 
   useEffect(() => {
     readSigning().then(setSigning);
+    readInstallType().then(setInstallType);
   }, []);
 
   useEffect(() => {
@@ -157,22 +181,36 @@ export default function App() {
   }, []);
 
   const testFaceId = useCallback(async () => {
+    if (inExpoGo) {
+      setFaceId('Face ID cannot be tested inside Expo Go. Try it in the installed app.');
+      return;
+    }
     try {
       const hasHardware = await LocalAuthentication.hasHardwareAsync();
       const enrolled = await LocalAuthentication.isEnrolledAsync();
-      if (!hasHardware || !enrolled) {
-        setFaceId(`Can't test: Face ID hardware ${hasHardware ? 'found' : 'missing'}, face ${enrolled ? 'set up' : 'not set up'}.`);
+      // iOS gives the same "not available" answer for a phone without Face ID
+      // and for Face ID switched off for this app, so the text covers both.
+      if (!hasHardware) {
+        setFaceId(`Face ID is not available to this app. ${FACE_ID_SETTINGS}`);
+        return;
+      }
+      if (!enrolled) {
+        setFaceId("Can't test: no face is set up on this phone. Set up Face ID in Settings, then try again.");
         return;
       }
       setFaceId('Waiting for Face ID…');
       // Face ID only, with no passcode fallback, so a pass really means Face ID.
+      // The empty fallbackLabel hides the second button iOS adds after a missed scan.
       const result = await LocalAuthentication.authenticateAsync({
         promptMessage: 'Unlock Paisa Gin Test',
         cancelLabel: 'Cancel',
         disableDeviceFallback: true,
+        fallbackLabel: '',
       });
       if (result.success) {
         setFaceId(`Passed at ${formatClock(new Date(), true)}. Face ID works.`);
+      } else if (result.error === 'not_available') {
+        setFaceId(`Did not pass: not_available. ${FACE_ID_SETTINGS}`);
       } else {
         const warning = result.warning ? ` (${result.warning})` : '';
         setFaceId(`Did not pass: ${result.error}${warning}.`);
@@ -206,7 +244,10 @@ export default function App() {
           seconds: REMINDER_SECONDS,
         },
       });
-      setReminder(`Set for ${formatClock(fireAt, true)}. Close the app and lock the phone now.`);
+      const expoGoNote = inExpoGo ? ' Sent by Expo Go, so it does not count for check 6.' : '';
+      setReminder(
+        `Set for ${formatClock(fireAt, true)}. Turn off Focus and silent mode, then close the app and lock the phone. If nothing shows, look in Notification Centre.${expoGoNote}`,
+      );
     } catch (e) {
       setReminder(`Error: ${errorText(e)}`);
     }
@@ -218,6 +259,11 @@ export default function App() {
       <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.content}>
         <Text style={styles.title}>Paisa Gin</Text>
         <Text style={styles.subtitle}>Install test. Not the real app.</Text>
+        {inExpoGo && (
+          <Text style={styles.warn}>
+            Running inside Expo Go. Only check 1 counts here. Checks 3 to 7 need the installed app.
+          </Text>
+        )}
 
         <View style={styles.card}>
           <Text style={styles.label}>THIS COPY</Text>
@@ -225,15 +271,24 @@ export default function App() {
           <Text style={styles.muted}>
             App ID: {Application.applicationId ?? 'unknown'}
             {'\n'}Version: {Application.nativeApplicationVersion ?? '?'} ({Application.nativeBuildVersion ?? '?'})
+            {'\n'}
+            {inExpoGo
+              ? "These 2 lines are Expo Go's own, not the test app's."
+              : 'Sideloadly may add an ending to the App ID. That is expected.'}
           </Text>
         </View>
 
         <View style={styles.card}>
           <Text style={styles.label}>SIGNING (CHECKS 3 AND 7)</Text>
           {signing.state === 'loading' && <Text style={styles.body}>Reading…</Text>}
-          {signing.state === 'none' && (
-            <Text style={styles.body}>No signing file in this copy. Normal inside Expo Go.</Text>
-          )}
+          {signing.state === 'none' &&
+            (buildInfo.builtAt ? (
+              <Text style={styles.warn}>
+                No signing file found in this installed copy. The expiry cannot be shown. Report this.
+              </Text>
+            ) : (
+              <Text style={styles.body}>No signing file in this copy. Normal inside Expo Go.</Text>
+            ))}
           {signing.state === 'error' && <Text style={styles.warn}>{signing.message}</Text>}
           {signing.state === 'found' && (
             <>
@@ -242,6 +297,7 @@ export default function App() {
               {signing.signed && <Text style={styles.muted}>Signed {formatDate(signing.signed)}</Text>}
             </>
           )}
+          <Text style={styles.muted}>Install type iOS reports: {installType}</Text>
         </View>
 
         <View style={styles.card}>

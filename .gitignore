@@ -39,3 +39,17 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# local secrets, downloaded builds and build output (this repo is public)
+.env
+.env.*
+!.env.example
+/build/
+*.ipa
+*.xcarchive
+Payload/
+*.zip
+*.log
+*.cer
+*.certSigningRequest
+.claude/settings.local.json
