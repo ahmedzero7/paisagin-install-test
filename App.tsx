@@ -102,16 +102,20 @@ async function readSigning(): Promise<Signing> {
 }
 
 const INSTALL_TYPES: Record<number, string> = {
-  [Application.ApplicationReleaseType.UNKNOWN]: 'unknown',
+  [Application.ApplicationReleaseType.UNKNOWN]: 'signing file present but not readable',
   [Application.ApplicationReleaseType.SIMULATOR]: 'simulator',
   [Application.ApplicationReleaseType.ENTERPRISE]: 'enterprise',
-  [Application.ApplicationReleaseType.DEVELOPMENT]: 'development',
+  [Application.ApplicationReleaseType.DEVELOPMENT]: 'development (signing file found)',
   [Application.ApplicationReleaseType.AD_HOC]: 'ad hoc',
-  [Application.ApplicationReleaseType.APP_STORE]: 'App Store',
+  [Application.ApplicationReleaseType.APP_STORE]: inExpoGo
+    ? 'no signing file (normal inside Expo Go)'
+    : 'no signing file, or one without a device list',
 };
 
-// What iOS itself says about how this copy was installed. A second opinion
-// on the signing file: "development" means iOS found one.
+// expo-application reads the same embedded.mobileprovision a second way, in
+// native code. "development" means it found and parsed one. "App Store" is
+// only its default when the file is missing or lists no devices. iOS itself
+// reports nothing here.
 async function readInstallType(): Promise<string> {
   try {
     const type = await Application.getIosApplicationReleaseTypeAsync();
@@ -297,7 +301,7 @@ export default function App() {
               {signing.signed && <Text style={styles.muted}>Signed {formatDate(signing.signed)}</Text>}
             </>
           )}
-          <Text style={styles.muted}>Install type iOS reports: {installType}</Text>
+          <Text style={styles.muted}>Second read of the signing file: {installType}</Text>
         </View>
 
         <View style={styles.card}>

@@ -56,13 +56,14 @@ Before starting:
 
 After Sideloadly reports success:
 
-1. Tap the new app icon once. iOS refuses to open it (Untrusted Developer or
-   Developer Mode Required). That is expected, and it makes the Developer Mode
-   switch appear if it was missing.
-2. With the phone online: Settings > General > VPN & Device Management > tap the
+1. With the phone online: Settings > General > VPN & Device Management > tap the
    Apple ID email used in Sideloadly > Trust.
-3. Settings > Privacy & Security > Developer Mode > on > Restart. After the
-   restart, confirm and enter the passcode.
+2. Tap the new app icon once. If iOS refuses to open it (Developer Mode
+   Required), that is expected, and the Developer Mode switch may only appear
+   after this. If the app opens, skip step 3.
+3. Settings > Privacy & Security > Developer Mode > on > Restart. If the switch
+   is not there, tap the app icon once more and look again. After the restart,
+   unlock the phone, tap Enable (or Turn On) and enter the passcode.
 4. Open the app. Then open it again with the PC off (check 4).
 
 Leave Developer Mode on. With it off the app will not open.
